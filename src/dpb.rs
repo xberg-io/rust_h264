@@ -56,6 +56,13 @@ pub struct Motion {
 }
 
 impl Motion {
+    fn unavailable_storage_bytes(total_mbs: usize) -> Option<usize> {
+        use core::mem::size_of;
+
+        let block_bytes = 2 * (size_of::<[i16; 2]>() + size_of::<i8>() + size_of::<i32>());
+        total_mbs.checked_mul(16)?.checked_mul(block_bytes)
+    }
+
     fn storage_bytes(&self) -> Option<usize> {
         [
             buffer_bytes(&self.mv_l0),
@@ -168,13 +175,16 @@ impl core::fmt::Debug for DecodedPicture {
 }
 
 impl DecodedPicture {
-    fn storage_bytes(&self) -> Option<usize> {
-        let planes = self
-            .planes
+    fn plane_bytes_total(&self) -> Option<usize> {
+        self.planes
             .iter()
-            .try_fold(0usize, |total, plane| total.checked_add(plane.len()))?;
-        let own_bytes =
-            planes.checked_add(self.motion.get().map_or(Some(0), Motion::storage_bytes)?)?;
+            .try_fold(0usize, |total, plane| total.checked_add(plane.len()))
+    }
+
+    fn storage_bytes(&self) -> Option<usize> {
+        let own_bytes = self
+            .plane_bytes_total()?
+            .checked_add(self.motion.get().map_or(Some(0), Motion::storage_bytes)?)?;
         // A field/frame view can keep earlier pictures alive after DPB eviction. Counting a
         // shared source twice is conservative and avoids allocating an identity set.
         match &self.view_source {
@@ -578,6 +588,8 @@ pub struct Dpb {
     prev_ref_frame_num: Option<u32>,
 }
 
+pub(crate) type GapPictureAdmission<'a> = dyn FnMut(&Dpb, Option<usize>) -> bool + 'a;
+
 impl Dpb {
     pub(crate) fn picture_storage_bytes(&self) -> Option<usize> {
         self.entries.iter().try_fold(0usize, |total, entry| {
@@ -662,9 +674,14 @@ impl Dpb {
     /// short-term reference with its POC advanced by 2, in case a stream
     /// does reference one. Only the last `max_num_ref_frames` of a long gap
     /// can survive the sliding window, so earlier ones are skipped.
-    pub(crate) fn fill_frame_num_gap(&mut self, frame_num: u32, max_frame_num: u32) {
+    pub(crate) fn fill_frame_num_gap(
+        &mut self,
+        frame_num: u32,
+        max_frame_num: u32,
+        mut admit_picture: Option<&mut GapPictureAdmission<'_>>,
+    ) -> bool {
         let Some(prev) = self.prev_ref_frame_num else {
-            return;
+            return true;
         };
         // prev is out of range only when the SPS changed without an IDR
         // (a broken stream); there is no gap to fill then.
@@ -674,7 +691,7 @@ impl Dpb {
             || frame_num == prev
             || frame_num == (prev + 1) % max_frame_num
         {
-            return;
+            return true;
         }
         let missing = (frame_num + max_frame_num - prev - 1) % max_frame_num;
         let skip = missing.saturating_sub(self.max_ref_frames.max(1) as u32);
@@ -687,6 +704,15 @@ impl Dpb {
             else {
                 break;
             };
+            let total_mbs = latest.mb_width as usize * (latest.height as usize / 16);
+            if let Some(admit_picture) = admit_picture.as_deref_mut() {
+                let new_bytes = latest.plane_bytes_total().and_then(|bytes| {
+                    bytes.checked_add(Motion::unavailable_storage_bytes(total_mbs)?)
+                });
+                if !admit_picture(self, new_bytes) {
+                    return false;
+                }
+            }
             latest.wait_complete();
             let meta = PictureMeta {
                 width: latest.width,
@@ -700,7 +726,6 @@ impl Dpb {
                 chroma_422: latest.chroma_422,
                 sample_bytes: latest.sample_bytes,
             };
-            let total_mbs = latest.mb_width as usize * (latest.height as usize / 16);
             let pic = DecodedPicture::new_complete(
                 meta,
                 latest.luma().to_vec(),
@@ -712,6 +737,7 @@ impl Dpb {
             unused = (unused + 1) % max_frame_num;
         }
         self.prev_ref_frame_num = Some((frame_num + max_frame_num - 1) % max_frame_num);
+        true
     }
 
     /// Insert a decoded picture into the DPB.

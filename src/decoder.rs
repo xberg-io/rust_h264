@@ -7,8 +7,8 @@ use crate::bitstream::BitstreamReader;
 use crate::deblock::{self, MbInfo, MbType};
 use crate::decode_cabac::CabacMbResult;
 use crate::dpb::{
-    buffer_bytes, DecodedPicture, Dpb, Motion, PictureMeta, PictureStructure, PictureWriter,
-    ReferenceStatus,
+    buffer_bytes, DecodedPicture, Dpb, GapPictureAdmission, Motion, PictureMeta, PictureStructure,
+    PictureWriter, ReferenceStatus,
 };
 use crate::error::DecodeError;
 use crate::mv_pred::WeightContext;
@@ -478,6 +478,20 @@ struct PictureStorageBudget {
 }
 
 impl PictureStorageBudget {
+    fn admit_gap_picture(
+        &mut self,
+        dpb: &Dpb,
+        other_pictures: Option<usize>,
+        new_bytes: Option<usize>,
+    ) -> bool {
+        let required = || {
+            dpb.picture_storage_bytes()?
+                .checked_add(other_pictures?)?
+                .checked_add(new_bytes?)
+        };
+        self.admit(required())
+    }
+
     fn admit(&mut self, required: Option<usize>) -> bool {
         if self.refusal.is_some() {
             return false;
@@ -494,11 +508,12 @@ impl PictureStorageBudget {
 }
 
 /// A streaming decoder with macroblock admission and a picture-storage check
-/// before initializing a picture or copying it into the decoded picture buffer.
+/// before initializing a picture, copying it into the decoded picture buffer,
+/// or copying a reference to fill a frame-number gap.
 ///
 /// The byte count includes live coded planes, pending picture arrays, stored
 /// reference motion data and buffers set to coexist with them at those two
-/// boundaries. It does not bound all allocations: parameter sets, building
+/// checkpoints. It does not bound all allocations: parameter sets, building
 /// reference lists and field views, variable slice storage and output cropping
 /// or field assembly require additional checks.
 pub struct PictureLimitedDecoder {
@@ -732,11 +747,13 @@ impl Decoder {
     fn live_picture_storage(&self) -> Option<usize> {
         self.dpb
             .picture_storage_bytes()?
-            .checked_add(
-                self.pending
-                    .as_ref()
-                    .map_or(Some(0), PictureState::storage_bytes)?,
-            )?
+            .checked_add(self.unbuffered_picture_storage()?)
+    }
+
+    fn unbuffered_picture_storage(&self) -> Option<usize> {
+        self.pending
+            .as_ref()
+            .map_or(Some(0), PictureState::storage_bytes)?
             .checked_add(
                 self.pending_field
                     .as_ref()
@@ -793,10 +810,38 @@ impl Decoder {
     fn decode_slice(
         &mut self,
         nal: &NalUnit,
-        budget: Option<&mut MacroblockBudget>,
+        mut budget: Option<&mut MacroblockBudget>,
         finalized: Option<&Frame>,
     ) -> Result<(), DecodeError> {
-        let plan = prepare_slice(&self.sps_table, &self.pps_table, &mut self.dpb, nal)?;
+        let plan = if let Some(storage) = budget
+            .as_deref_mut()
+            .and_then(|budget| budget.picture_storage.as_mut())
+        {
+            let other_pictures = self.unbuffered_picture_storage().and_then(|bytes| {
+                bytes.checked_add(finalized.map_or(Some(0), Frame::storage_bytes)?)
+            });
+            let mut admit_gap_picture = |dpb: &Dpb, new_bytes: Option<usize>| {
+                storage.admit_gap_picture(dpb, other_pictures, new_bytes)
+            };
+            prepare_slice_with_gap_admission(
+                &self.sps_table,
+                &self.pps_table,
+                &mut self.dpb,
+                nal,
+                Some(&mut admit_gap_picture),
+            )?
+        } else {
+            prepare_slice_with_gap_admission(
+                &self.sps_table,
+                &self.pps_table,
+                &mut self.dpb,
+                nal,
+                None,
+            )?
+        };
+        let Some(plan) = plan else {
+            return Ok(());
+        };
         if let Some(budget) = budget {
             if !budget.reserve(plan.total_mbs)
                 || !budget.admit_picture_storage(|| {
@@ -1062,12 +1107,24 @@ pub(crate) fn is_redundant_slice(
         .is_ok_and(|(header, _)| header.redundant_pic_cnt > 0)
 }
 
+#[cfg(feature = "std")]
 pub(crate) fn prepare_slice(
     sps_table: &BTreeMap<u32, Arc<Sps>>,
     pps_table: &BTreeMap<u32, Arc<Pps>>,
     dpb: &mut Dpb,
     nal: &NalUnit,
 ) -> Result<SlicePlan, DecodeError> {
+    let plan = prepare_slice_with_gap_admission(sps_table, pps_table, dpb, nal, None)?;
+    Ok(plan.expect("preparing an unlimited slice cannot refuse a gap picture"))
+}
+
+fn prepare_slice_with_gap_admission(
+    sps_table: &BTreeMap<u32, Arc<Sps>>,
+    pps_table: &BTreeMap<u32, Arc<Pps>>,
+    dpb: &mut Dpb,
+    nal: &NalUnit,
+    admit_gap_picture: Option<&mut GapPictureAdmission<'_>>,
+) -> Result<Option<SlicePlan>, DecodeError> {
     #[cfg(feature = "profile")]
     let _setup_timer = crate::profile::PhaseTimer::start(crate::profile::Phase::SliceSetup);
     // The slice header starts with first_mb_in_slice, slice_type and
@@ -1128,8 +1185,10 @@ pub(crate) fn prepare_slice(
     };
     // Skipped frame_num values become "non-existing" reference frames
     // (spec 8.2.5.2); later slices of the picture find no gap left
-    if nal.nal_unit_type != NalUnitType::SliceIdr {
-        dpb.fill_frame_num_gap(header.frame_num, max_frame_num);
+    if nal.nal_unit_type != NalUnitType::SliceIdr
+        && !dpb.fill_frame_num_gap(header.frame_num, max_frame_num, admit_gap_picture)
+    {
+        return Ok(None);
     }
     let mut ref_pic_list = if is_p_slice {
         let mut refs = dpb.short_term_ref_list(
@@ -1346,7 +1405,7 @@ pub(crate) fn prepare_slice(
 
     let slice_qp = header.qp_y(pps);
 
-    Ok(SlicePlan {
+    Ok(Some(SlicePlan {
         sps: Arc::clone(sps),
         pps: Arc::clone(pps),
         header_end: reader.position(),
@@ -1375,7 +1434,7 @@ pub(crate) fn prepare_slice(
         total_mbs,
         crop_x,
         crop_y,
-    })
+    }))
 }
 
 /// Macroblock-decode half of slice decoding: creates or continues the
@@ -2869,6 +2928,63 @@ mod tests {
     use super::*;
     use crate::nal::parse_annex_b;
     use std::collections::HashMap;
+
+    #[test]
+    fn picture_storage_precharges_plain_frame_number_gap_reference() {
+        let nals = parse_annex_b(include_bytes!("../testdata/single_frame.h264"));
+        let make_reference = || {
+            let mut decoder = Decoder::new();
+            for nal in &nals {
+                assert!(decoder.decode_nal(nal).unwrap().is_none());
+            }
+            assert!(decoder.flush().is_some());
+            decoder.dpb.set_max_ref_frames(2);
+            decoder
+        };
+        let original = make_reference();
+        let held = original.dpb.picture_storage_bytes().unwrap();
+        let plane_bytes = include_bytes!("../testdata/single_frame.yuv").len();
+        // One macroblock, sixteen vectors, indices and POCs for each of the two reference lists.
+        let synthesized = plane_bytes + 2 * 16 * (4 + 1 + 4);
+        let limit = held + synthesized;
+        let run = |dpb: &mut Dpb, limit, next| {
+            let mut budget = PictureStorageBudget {
+                limit,
+                refusal: None,
+            };
+            let mut admit = |dpb: &Dpb, bytes| budget.admit_gap_picture(dpb, Some(0), bytes);
+            let completed = dpb.fill_frame_num_gap(next, 16, Some(&mut admit));
+            (completed, budget.refusal)
+        };
+
+        let mut sequential = make_reference();
+        assert_eq!(run(&mut sequential.dpb, held, 1), (true, None));
+        assert_eq!(sequential.dpb.picture_storage_bytes(), Some(held));
+
+        let mut gap = make_reference();
+        assert_eq!(
+            run(&mut gap.dpb, limit - 1, 2),
+            (
+                false,
+                Some(PictureStorageLimitExceeded {
+                    required: Some(limit),
+                    limit: limit - 1
+                })
+            )
+        );
+        assert_eq!(gap.dpb.picture_storage_bytes(), Some(held));
+        assert_eq!(run(&mut gap.dpb, limit, 2), (true, None));
+        assert_eq!(gap.dpb.picture_storage_bytes(), Some(limit));
+        let references = gap.dpb.short_term_ref_list(2, 16, false, false);
+        assert_eq!(
+            references
+                .iter()
+                .map(|reference| reference.frame_num)
+                .collect::<Vec<_>>(),
+            [1, 0]
+        );
+        assert_eq!(references[0].luma(), references[1].luma());
+    }
 
     #[test]
     fn picture_storage_counts_planes_and_macroblock_scratch_before_setup() {
