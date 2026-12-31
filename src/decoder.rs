@@ -569,13 +569,18 @@ impl PictureLimitedDecoder {
         self.inner
             .decoder
             .reserve_finalization(Some(&mut self.inner.budget));
-        self.picture_status()?;
-        if let Some(error) = self.inner.budget.refusal {
-            return Err(PictureLimitedDecodeError::Decode(
-                MacroblockDecodeError::Limit(error),
-            ));
-        }
+        self.budget_status()?;
         Ok(self.inner.decoder.flush())
+    }
+
+    fn budget_status(&self) -> Result<(), PictureLimitedDecodeError> {
+        self.picture_status()?;
+        match self.inner.budget.refusal {
+            Some(error) => Err(PictureLimitedDecodeError::Decode(
+                MacroblockDecodeError::Limit(error),
+            )),
+            None => Ok(()),
+        }
     }
 
     fn picture_status(&self) -> Result<(), PictureLimitedDecodeError> {
@@ -672,9 +677,10 @@ impl InputLimitedDecoder {
         }
     }
 
-    /// Admit and decode one NAL. An input refusal permanently stops decoding.
+    /// Admit and decode one NAL. The first budget refusal permanently stops
+    /// decoding and is returned by later calls.
     pub fn decode_nal(&mut self, nal: &NalUnit) -> Result<Option<Frame>, InputLimitedDecodeError> {
-        self.input_status()?;
+        self.admission_status()?;
         let required = nal.rbsp.len();
         match (
             self.remaining_nals.checked_sub(1),
@@ -700,15 +706,19 @@ impl InputLimitedDecoder {
     }
 
     /// Finish the pending picture without spending input budget. A prior
-    /// input refusal still prevents any output.
+    /// budget refusal still prevents any output.
     pub fn flush(&mut self) -> Result<Option<Frame>, InputLimitedDecodeError> {
-        self.input_status()?;
+        self.admission_status()?;
         self.inner.flush().map_err(InputLimitedDecodeError::Decode)
     }
 
-    fn input_status(&self) -> Result<(), InputLimitedDecodeError> {
-        self.refusal
-            .map_or(Ok(()), |error| Err(InputLimitedDecodeError::Input(error)))
+    fn admission_status(&self) -> Result<(), InputLimitedDecodeError> {
+        if let Some(error) = self.refusal {
+            return Err(InputLimitedDecodeError::Input(error));
+        }
+        self.inner
+            .budget_status()
+            .map_err(InputLimitedDecodeError::Decode)
     }
 }
 
@@ -3384,6 +3394,80 @@ mod tests {
         ));
         assert!(bounded.inner.inner.decoder.sps_table.is_empty());
         assert_eq!(bounded.remaining_nals, 1);
+    }
+
+    fn input_limits_preserve_inner_refusal(
+        macroblocks: usize,
+        picture_bytes: usize,
+        check_reason: impl Fn(&InputLimitedDecodeError) -> bool,
+    ) {
+        let nals = parse_annex_b(include_bytes!("../testdata/single_frame.h264"));
+        let first = nals
+            .iter()
+            .position(|nal| nal.nal_unit_type == NalUnitType::SliceIdr)
+            .expect("ordinary first picture");
+        let slice = &nals[first];
+        let preceding_bytes = nals[..first]
+            .iter()
+            .map(|nal| nal.rbsp.len())
+            .sum::<usize>();
+        let slice_bytes = slice.rbsp.len();
+        let mut bounded = InputLimitedDecoder::new(
+            macroblocks,
+            picture_bytes,
+            first + 2,
+            preceding_bytes + 2 * slice_bytes,
+        );
+        for nal in &nals[..first] {
+            assert!(bounded.decode_nal(nal).unwrap().is_none());
+        }
+        let check_error = |result: Result<Option<Frame>, InputLimitedDecodeError>| {
+            let error = result.expect_err("the first terminal refusal must stop the decoder");
+            assert!(
+                check_reason(&error),
+                "unexpected terminal refusal: {error:?}"
+            );
+            format!("{error}")
+        };
+        let first_error = check_error(bounded.decode_nal(slice));
+        assert_eq!(
+            (bounded.remaining_nals, bounded.remaining_rbsp_bytes),
+            (1, slice_bytes)
+        );
+        assert_eq!(check_error(bounded.decode_nal(slice)), first_error);
+        assert_eq!(check_error(bounded.decode_nal(slice)), first_error);
+        assert_eq!(check_error(bounded.flush()), first_error);
+        assert_eq!(
+            (bounded.remaining_nals, bounded.remaining_rbsp_bytes),
+            (1, slice_bytes)
+        );
+    }
+
+    #[test]
+    fn input_limits_keep_the_first_macroblock_refusal() {
+        input_limits_preserve_inner_refusal(0, usize::MAX, |error| {
+            matches!(
+                error,
+                InputLimitedDecodeError::Decode(PictureLimitedDecodeError::Decode(
+                    MacroblockDecodeError::Limit(MacroblockLimitExceeded {
+                        required: 1,
+                        remaining: 0
+                    })
+                ))
+            )
+        });
+    }
+
+    #[test]
+    fn input_limits_keep_the_first_picture_storage_refusal() {
+        input_limits_preserve_inner_refusal(usize::MAX, 0, |error| {
+            matches!(
+                error,
+                InputLimitedDecodeError::Decode(PictureLimitedDecodeError::PictureStorage(
+                    PictureStorageLimitExceeded { required: Some(bytes), limit: 0 }
+                )) if *bytes > 0
+            )
+        });
     }
 
     #[test]
