@@ -237,6 +237,127 @@ pub struct Decoder {
     deferred_error: Option<DecodeError>,
 }
 
+/// A streaming [`Decoder`] with a cumulative budget for macroblock processing.
+///
+/// It reserves one visit per coded macroblock before decoding each slice, and
+/// one per macroblock before finalizing a picture. Charging the full picture
+/// even for short slices gives a conservative bound on these passes. Input
+/// parsing, other decoder work, and live storage require separate limits.
+pub struct MacroblockLimitedDecoder {
+    decoder: Decoder,
+    budget: MacroblockBudget,
+}
+
+/// A macroblock pass could not start within the remaining budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MacroblockLimitExceeded {
+    /// Visits the next pass needed to reserve.
+    pub required: usize,
+    /// Visits left before it tried to reserve them.
+    pub remaining: usize,
+}
+
+impl core::fmt::Display for MacroblockLimitExceeded {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            out,
+            "macroblock pass requires {} visits, {} remain",
+            self.required, self.remaining
+        )
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for MacroblockLimitExceeded {}
+
+/// A failure from [`MacroblockLimitedDecoder::decode_nal`].
+#[derive(Debug)]
+pub enum MacroblockDecodeError {
+    /// The ordinary decoder rejected the NAL.
+    Decode(DecodeError),
+    /// The decoder stopped before a macroblock pass exceeded its budget.
+    Limit(MacroblockLimitExceeded),
+}
+
+impl core::fmt::Display for MacroblockDecodeError {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Decode(error) => core::fmt::Display::fmt(error, out),
+            Self::Limit(error) => core::fmt::Display::fmt(error, out),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for MacroblockDecodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Decode(error) => Some(error),
+            Self::Limit(error) => Some(error),
+        }
+    }
+}
+
+struct MacroblockBudget {
+    remaining: usize,
+    refusal: Option<MacroblockLimitExceeded>,
+}
+
+impl MacroblockBudget {
+    fn reserve(&mut self, required: usize) -> bool {
+        if self.refusal.is_some() {
+            return false;
+        }
+        let Some(remaining) = self.remaining.checked_sub(required) else {
+            self.refusal = Some(MacroblockLimitExceeded {
+                required,
+                remaining: self.remaining,
+            });
+            return false;
+        };
+        self.remaining = remaining;
+        true
+    }
+}
+
+impl MacroblockLimitedDecoder {
+    /// Create a decoder with the given number of macroblock visits.
+    pub fn new(max_macroblock_visits: usize) -> Self {
+        Self {
+            decoder: Decoder::new(),
+            budget: MacroblockBudget {
+                remaining: max_macroblock_visits,
+                refusal: None,
+            },
+        }
+    }
+
+    /// Feed a NAL as in [`Decoder::decode_nal`]. A limit refusal stops this
+    /// decoder permanently and takes precedence over any buffered frame.
+    pub fn decode_nal(&mut self, nal: &NalUnit) -> Result<Option<Frame>, MacroblockDecodeError> {
+        if let Some(error) = self.budget.refusal {
+            return Err(MacroblockDecodeError::Limit(error));
+        }
+        let frame = self
+            .decoder
+            .decode_nal_with_budget(nal, Some(&mut self.budget));
+        if let Some(error) = self.budget.refusal {
+            return Err(MacroblockDecodeError::Limit(error));
+        }
+        frame.map_err(MacroblockDecodeError::Decode)
+    }
+
+    /// Finish the pending picture if the budget allows it. A limit refusal
+    /// prevents this and all later calls from returning a frame.
+    pub fn flush(&mut self) -> Result<Option<Frame>, MacroblockLimitExceeded> {
+        self.decoder.reserve_finalization(Some(&mut self.budget));
+        if let Some(error) = self.budget.refusal {
+            return Err(error);
+        }
+        Ok(self.decoder.flush())
+    }
+}
+
 impl Default for Decoder {
     fn default() -> Self {
         Self::new()
@@ -277,7 +398,15 @@ impl Decoder {
     /// Call [`flush`](Self::flush) after the last NAL to retrieve any
     /// remaining buffered frame.
     pub fn decode_nal(&mut self, nal: &NalUnit) -> Result<Option<Frame>, DecodeError> {
-        match self.decode_nal_split(nal) {
+        self.decode_nal_with_budget(nal, None)
+    }
+
+    fn decode_nal_with_budget(
+        &mut self,
+        nal: &NalUnit,
+        budget: Option<&mut MacroblockBudget>,
+    ) -> Result<Option<Frame>, DecodeError> {
+        match self.decode_nal_split(nal, budget) {
             (Some(frame), Err(e)) => {
                 self.deferred_error.get_or_insert(e);
                 Ok(Some(frame))
@@ -291,7 +420,12 @@ impl Decoder {
     /// [`decode_nal`](Self::decode_nal) returning the completed previous
     /// frame (if any) and this NAL's result separately, so a broken slice
     /// header doesn't lose the frame its slice completed.
-    fn decode_nal_split(&mut self, nal: &NalUnit) -> (Option<Frame>, Result<(), DecodeError>) {
+    fn decode_nal_split(
+        &mut self,
+        nal: &NalUnit,
+        mut budget: Option<&mut MacroblockBudget>,
+    ) -> (Option<Frame>, Result<(), DecodeError>) {
+        // The opt-in wrapper reads a budget refusal separately from recoverable decode errors.
         #[cfg(feature = "profile")]
         let _profile_timer = crate::profile::PhaseTimer::start(crate::profile::Phase::DecodeNal);
         match nal.nal_unit_type {
@@ -315,6 +449,9 @@ impl Decoder {
 
                 // Finalize pending frame if a new picture starts
                 let prev_frame = if is_new_picture {
+                    if !self.reserve_finalization(budget.as_deref_mut()) {
+                        return (None, Ok(()));
+                    }
                     self.finalize_pending()
                 } else {
                     None
@@ -327,7 +464,7 @@ impl Decoder {
                 // previous picture is still returned). Errors that leave no
                 // picture, such as a broken slice header starting a new
                 // one, are.
-                let result = match self.decode_slice(nal) {
+                let result = match self.decode_slice(nal, budget) {
                     Err(_e) if self.pending.is_some() => Ok(()),
                     result => result,
                 };
@@ -372,6 +509,13 @@ impl Decoder {
     pub fn frame_rate_f64(&self) -> Option<f64> {
         let (n, d) = self.frame_rate()?;
         Some(n as f64 / d as f64)
+    }
+
+    fn reserve_finalization(&self, budget: Option<&mut MacroblockBudget>) -> bool {
+        match (budget, self.pending.as_ref()) {
+            (Some(budget), Some(picture)) => budget.reserve(picture.mb_slice_id.len()),
+            _ => true,
+        }
     }
 
     /// Finalize the pending picture: apply deblocking, insert into DPB, return frame.
@@ -420,8 +564,15 @@ impl Decoder {
         core::mem::take(&mut self.period_start)
     }
 
-    fn decode_slice(&mut self, nal: &NalUnit) -> Result<(), DecodeError> {
+    fn decode_slice(
+        &mut self,
+        nal: &NalUnit,
+        budget: Option<&mut MacroblockBudget>,
+    ) -> Result<(), DecodeError> {
         let plan = prepare_slice(&self.sps_table, &self.pps_table, &mut self.dpb, nal)?;
+        if budget.is_some_and(|budget| !budget.reserve(plan.total_mbs)) {
+            return Ok(());
+        }
         let pending = self.pending.take();
         // run_slice always leaves a picture (on failure, the MBs decoded
         // before the error), a new one when none was pending
@@ -2266,7 +2417,7 @@ impl<M> OrderedDecoder<M> {
         // Decode the NAL. Note that decode_nal returns the PREVIOUS frame
         // (the picture that just got finalized when this NAL started a new
         // one), so the returned frame still belongs to the current gop_id.
-        let (frame, result) = self.inner.decode_nal_split(nal);
+        let (frame, result) = self.inner.decode_nal_split(nal, None);
         let events = self.inner.take_picture_events();
         let frame_meta = self.finalized_meta(events.finalized_field, frame.is_some());
         if events.started_picture {
@@ -2432,6 +2583,79 @@ mod tests {
     use super::*;
     use crate::nal::parse_annex_b;
     use std::collections::HashMap;
+
+    #[test]
+    fn macroblock_budget_admits_slice_and_flush_at_exact_limit() {
+        let nals = parse_annex_b(include_bytes!("../testdata/single_frame.h264"));
+        let mut decoder = MacroblockLimitedDecoder::new(2);
+        for nal in &nals {
+            assert!(decoder.decode_nal(nal).unwrap().is_none());
+        }
+        assert_eq!(decoder.budget.remaining, 1);
+        let frame = decoder.flush().unwrap().expect("decoded picture");
+        assert_eq!((frame.width, frame.height), (16, 16));
+        let decoded: Vec<u8> = frame.y.into_iter().chain(frame.u).chain(frame.v).collect();
+        assert_eq!(
+            decoded.as_slice(),
+            include_bytes!("../testdata/single_frame.yuv")
+        );
+        assert_eq!(decoder.budget.remaining, 0);
+        assert!(decoder.flush().unwrap().is_none());
+    }
+
+    #[test]
+    fn macroblock_budget_refuses_slice_before_picture_setup() {
+        let nals = parse_annex_b(include_bytes!("../testdata/single_frame.h264"));
+        let mut decoder = MacroblockLimitedDecoder::new(0);
+        let slice = nals
+            .iter()
+            .position(|nal| nal.nal_unit_type == NalUnitType::SliceIdr)
+            .unwrap();
+        for nal in &nals[..slice] {
+            assert!(decoder.decode_nal(nal).unwrap().is_none());
+        }
+        let expected = MacroblockLimitExceeded {
+            required: 1,
+            remaining: 0,
+        };
+        assert!(
+            matches!(decoder.decode_nal(&nals[slice]), Err(MacroblockDecodeError::Limit(error)) if error == expected)
+        );
+        assert!(decoder.decoder.pending.is_none());
+        assert!(matches!(decoder.flush(), Err(error) if error == expected));
+    }
+
+    #[test]
+    fn macroblock_budget_refuses_pending_picture_in_flush_and_next_picture() {
+        let nals = parse_annex_b(include_bytes!("../testdata/single_frame.h264"));
+        let expected = MacroblockLimitExceeded {
+            required: 1,
+            remaining: 0,
+        };
+        for flush in [true, false] {
+            let mut decoder = MacroblockLimitedDecoder::new(1);
+            for nal in &nals {
+                assert!(decoder.decode_nal(nal).unwrap().is_none());
+            }
+            assert!(decoder.decoder.pending.is_some());
+            let slice = nals
+                .iter()
+                .find(|nal| nal.nal_unit_type == NalUnitType::SliceIdr)
+                .unwrap();
+            if flush {
+                assert!(matches!(decoder.flush(), Err(error) if error == expected));
+            } else {
+                assert!(
+                    matches!(decoder.decode_nal(slice), Err(MacroblockDecodeError::Limit(error)) if error == expected)
+                );
+            }
+            assert!(decoder.decoder.pending.is_some());
+            assert!(
+                matches!(decoder.decode_nal(slice), Err(MacroblockDecodeError::Limit(error)) if error == expected)
+            );
+            assert!(matches!(decoder.flush(), Err(error) if error == expected));
+        }
+    }
 
     #[test]
     fn test_decode_single_idr_frame() {
@@ -4355,7 +4579,7 @@ mod tests {
             // decode_nal conceals the error (the MBs before it are kept),
             // so check the slice decode itself
             assert!(matches!(
-                decoder.decode_slice(&truncated),
+                decoder.decode_slice(&truncated, None),
                 Err(DecodeError::InvalidSyntax(
                     "CABAC read past the end of the slice data"
                 ))
