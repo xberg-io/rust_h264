@@ -512,8 +512,8 @@ impl PictureStorageBudget {
 /// or copying a reference to fill a frame-number gap.
 ///
 /// The byte count includes live coded planes, pending picture arrays, stored
-/// reference motion data and buffers set to coexist with them at those two
-/// checkpoints. It does not bound all allocations: parameter sets, building
+/// reference motion data and buffers set to coexist with them at each
+/// checkpoint. It does not bound all allocations: parameter sets, building
 /// reference lists and field views, variable slice storage and output cropping
 /// or field assembly require additional checks.
 pub struct PictureLimitedDecoder {
