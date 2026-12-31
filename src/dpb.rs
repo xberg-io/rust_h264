@@ -56,6 +56,20 @@ pub struct Motion {
 }
 
 impl Motion {
+    fn storage_bytes(&self) -> Option<usize> {
+        [
+            buffer_bytes(&self.mv_l0),
+            buffer_bytes(&self.mv_l1),
+            buffer_bytes(&self.ref_idx_l0),
+            buffer_bytes(&self.ref_idx_l1),
+            buffer_bytes(&self.ref_poc_l0),
+            buffer_bytes(&self.ref_poc_l1),
+            buffer_bytes(&self.mb_field),
+        ]
+        .into_iter()
+        .try_fold(0usize, |total, bytes| total.checked_add(bytes?))
+    }
+
     /// Motion data for a picture whose content is unknown (all blocks intra).
     fn unavailable(total_mbs: usize) -> Self {
         let n = total_mbs * 16;
@@ -69,6 +83,10 @@ impl Motion {
             mb_field: Vec::new(),
         }
     }
+}
+
+pub(crate) fn buffer_bytes<T>(buffer: &Vec<T>) -> Option<usize> {
+    buffer.capacity().checked_mul(core::mem::size_of::<T>())
 }
 
 /// Picture metadata fixed when a picture is created.
@@ -150,6 +168,24 @@ impl core::fmt::Debug for DecodedPicture {
 }
 
 impl DecodedPicture {
+    fn storage_bytes(&self) -> Option<usize> {
+        let planes = self
+            .planes
+            .iter()
+            .try_fold(0usize, |total, plane| total.checked_add(plane.len()))?;
+        let own_bytes =
+            planes.checked_add(self.motion.get().map_or(Some(0), Motion::storage_bytes)?)?;
+        // A field/frame view can keep earlier pictures alive after DPB eviction. Counting a
+        // shared source twice is conservative and avoids allocating an identity set.
+        match &self.view_source {
+            Some(ViewSource::FieldOf(frame)) => own_bytes.checked_add(frame.storage_bytes()?),
+            Some(ViewSource::Pair(fields)) => fields.iter().try_fold(own_bytes, |total, field| {
+                total.checked_add(field.storage_bytes()?)
+            }),
+            None => Some(own_bytes),
+        }
+    }
+
     fn with_planes(meta: PictureMeta, planes: [SharedPlane; 3], progress: RowProgress) -> Self {
         Self {
             width: meta.width,
@@ -543,6 +579,22 @@ pub struct Dpb {
 }
 
 impl Dpb {
+    pub(crate) fn picture_storage_bytes(&self) -> Option<usize> {
+        self.entries.iter().try_fold(0usize, |total, entry| {
+            let total = total.checked_add(entry.pic.storage_bytes()?)?;
+            let total = match entry.field_views.get() {
+                Some(views) => views.iter().try_fold(total, |total, view| {
+                    total.checked_add(view.storage_bytes()?)
+                })?,
+                None => total,
+            };
+            match entry.frame_view.get() {
+                Some(view) => total.checked_add(view.storage_bytes()?),
+                None => Some(total),
+            }
+        })
+    }
+
     pub fn new(max_ref_frames: usize) -> Self {
         Self {
             max_ref_frames,

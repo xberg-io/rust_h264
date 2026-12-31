@@ -7,7 +7,8 @@ use crate::bitstream::BitstreamReader;
 use crate::deblock::{self, MbInfo, MbType};
 use crate::decode_cabac::CabacMbResult;
 use crate::dpb::{
-    DecodedPicture, Dpb, Motion, PictureMeta, PictureStructure, PictureWriter, ReferenceStatus,
+    buffer_bytes, DecodedPicture, Dpb, Motion, PictureMeta, PictureStructure, PictureWriter,
+    ReferenceStatus,
 };
 use crate::error::DecodeError;
 use crate::mv_pred::WeightContext;
@@ -86,6 +87,20 @@ pub struct Frame {
 }
 
 impl Frame {
+    fn storage_bytes(&self) -> Option<usize> {
+        self.y
+            .capacity()
+            .checked_add(self.u.capacity())?
+            .checked_add(self.v.capacity())
+    }
+
+    fn reference_copy_bytes(&self) -> Option<usize> {
+        self.y
+            .len()
+            .checked_add(self.u.len())?
+            .checked_add(self.v.len())
+    }
+
     /// Bytes per sample in `y`, `u` and `v`: 1, or 2 above 8 bits.
     pub fn bytes_per_sample(&self) -> usize {
         if self.bit_depth > 8 {
@@ -187,6 +202,40 @@ pub(crate) struct PictureState {
     pub(crate) crop_y: u32,
     /// Of the slice that created the picture; later slices must match it
     pub(crate) layout: PictureLayout,
+}
+
+impl PictureState {
+    fn storage_bytes(&self) -> Option<usize> {
+        [
+            self.frame.storage_bytes(),
+            buffer_bytes(&self.nc_luma),
+            buffer_bytes(&self.nc_cb),
+            buffer_bytes(&self.nc_cr),
+            buffer_bytes(&self.mv_store_l0),
+            buffer_bytes(&self.mv_store_l1),
+            buffer_bytes(&self.ref_idx_store_l0),
+            buffer_bytes(&self.ref_poc_store_l0),
+            buffer_bytes(&self.ref_poc_store_l1),
+            buffer_bytes(&self.ref_idx_store_l1),
+            buffer_bytes(&self.mvd_store),
+            buffer_bytes(&self.mvd_store_l1),
+            buffer_bytes(&self.mb_info),
+            buffer_bytes(&self.i4x4_modes),
+            buffer_bytes(&self.mb_cbp),
+            buffer_bytes(&self.mb_chroma_pred),
+            buffer_bytes(&self.mb_is_8x8dct),
+            buffer_bytes(&self.mb_skip),
+            buffer_bytes(&self.mb_is_direct),
+            buffer_bytes(&self.blk_is_direct),
+            buffer_bytes(&self.is_i16x16),
+            buffer_bytes(&self.mb_slice_id),
+            buffer_bytes(&self.mmco_ops),
+            buffer_bytes(&self.slice_deblock),
+            buffer_bytes(&self.mb_field_decoding),
+        ]
+        .into_iter()
+        .try_fold(0usize, |total, bytes| total.checked_add(bytes?))
+    }
 }
 
 /// Streaming H.264 decoder.
@@ -301,6 +350,7 @@ impl std::error::Error for MacroblockDecodeError {
 struct MacroblockBudget {
     remaining: usize,
     refusal: Option<MacroblockLimitExceeded>,
+    picture_storage: Option<PictureStorageBudget>,
 }
 
 impl MacroblockBudget {
@@ -318,6 +368,12 @@ impl MacroblockBudget {
         self.remaining = remaining;
         true
     }
+
+    fn admit_picture_storage(&mut self, required: impl FnOnce() -> Option<usize>) -> bool {
+        self.picture_storage
+            .as_mut()
+            .is_none_or(|storage| storage.admit(required()))
+    }
 }
 
 impl MacroblockLimitedDecoder {
@@ -328,6 +384,7 @@ impl MacroblockLimitedDecoder {
             budget: MacroblockBudget {
                 remaining: max_macroblock_visits,
                 refusal: None,
+                picture_storage: None,
             },
         }
     }
@@ -355,6 +412,145 @@ impl MacroblockLimitedDecoder {
             return Err(error);
         }
         Ok(self.decoder.flush())
+    }
+}
+
+/// A checked sum of tracked picture buffers exceeded the caller's ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureStorageLimitExceeded {
+    /// Simultaneously live bytes at the allocation boundary, or `None` if the sum overflowed.
+    pub required: Option<usize>,
+    /// The caller's ceiling for the tracked picture buffers.
+    pub limit: usize,
+}
+
+impl core::fmt::Display for PictureStorageLimitExceeded {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.required {
+            Some(required) => write!(
+                out,
+                "picture storage requires {required} bytes, limit is {}",
+                self.limit
+            ),
+            None => write!(
+                out,
+                "picture storage byte count overflowed, limit is {}",
+                self.limit
+            ),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for PictureStorageLimitExceeded {}
+
+/// A failure from the decoder with macroblock and picture-storage admission.
+#[derive(Debug)]
+pub enum PictureLimitedDecodeError {
+    /// A decoding error or a macroblock budget refusal.
+    Decode(MacroblockDecodeError),
+    /// The tracked sum was refused before the picture allocation or copy.
+    PictureStorage(PictureStorageLimitExceeded),
+}
+
+impl core::fmt::Display for PictureLimitedDecodeError {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Decode(error) => core::fmt::Display::fmt(error, out),
+            Self::PictureStorage(error) => core::fmt::Display::fmt(error, out),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for PictureLimitedDecodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Decode(error) => Some(error),
+            Self::PictureStorage(error) => Some(error),
+        }
+    }
+}
+
+struct PictureStorageBudget {
+    limit: usize,
+    refusal: Option<PictureStorageLimitExceeded>,
+}
+
+impl PictureStorageBudget {
+    fn admit(&mut self, required: Option<usize>) -> bool {
+        if self.refusal.is_some() {
+            return false;
+        }
+        if required.is_none_or(|bytes| bytes > self.limit) {
+            self.refusal = Some(PictureStorageLimitExceeded {
+                required,
+                limit: self.limit,
+            });
+            return false;
+        }
+        true
+    }
+}
+
+/// A streaming decoder with macroblock admission and a picture-storage check
+/// before initializing a picture or copying it into the decoded picture buffer.
+///
+/// The byte count includes live coded planes, pending picture arrays, stored
+/// reference motion data and buffers set to coexist with them at those two
+/// boundaries. It does not bound all allocations: parameter sets, building
+/// reference lists and field views, variable slice storage and output cropping
+/// or field assembly require additional checks.
+pub struct PictureLimitedDecoder {
+    inner: MacroblockLimitedDecoder,
+}
+
+impl PictureLimitedDecoder {
+    /// Set separate ceilings for macroblock visits and tracked live picture bytes.
+    pub fn new(max_macroblock_visits: usize, max_picture_storage_bytes: usize) -> Self {
+        let mut inner = MacroblockLimitedDecoder::new(max_macroblock_visits);
+        inner.budget.picture_storage = Some(PictureStorageBudget {
+            limit: max_picture_storage_bytes,
+            refusal: None,
+        });
+        Self { inner }
+    }
+
+    /// Decode one NAL. A budget refusal permanently stops this decoder.
+    pub fn decode_nal(
+        &mut self,
+        nal: &NalUnit,
+    ) -> Result<Option<Frame>, PictureLimitedDecodeError> {
+        self.picture_status()?;
+        let frame = self.inner.decode_nal(nal);
+        self.picture_status()?;
+        frame.map_err(PictureLimitedDecodeError::Decode)
+    }
+
+    /// Finish the pending picture if both ceilings permit it.
+    pub fn flush(&mut self) -> Result<Option<Frame>, PictureLimitedDecodeError> {
+        self.picture_status()?;
+        self.inner
+            .decoder
+            .reserve_finalization(Some(&mut self.inner.budget));
+        self.picture_status()?;
+        if let Some(error) = self.inner.budget.refusal {
+            return Err(PictureLimitedDecodeError::Decode(
+                MacroblockDecodeError::Limit(error),
+            ));
+        }
+        Ok(self.inner.decoder.flush())
+    }
+
+    fn picture_status(&self) -> Result<(), PictureLimitedDecodeError> {
+        self.inner
+            .budget
+            .picture_storage
+            .as_ref()
+            .and_then(|storage| storage.refusal)
+            .map_or(Ok(()), |error| {
+                Err(PictureLimitedDecodeError::PictureStorage(error))
+            })
     }
 }
 
@@ -464,7 +660,7 @@ impl Decoder {
                 // previous picture is still returned). Errors that leave no
                 // picture, such as a broken slice header starting a new
                 // one, are.
-                let result = match self.decode_slice(nal, budget) {
+                let result = match self.decode_slice(nal, budget, prev_frame.as_ref()) {
                     Err(_e) if self.pending.is_some() => Ok(()),
                     result => result,
                 };
@@ -513,9 +709,39 @@ impl Decoder {
 
     fn reserve_finalization(&self, budget: Option<&mut MacroblockBudget>) -> bool {
         match (budget, self.pending.as_ref()) {
-            (Some(budget), Some(picture)) => budget.reserve(picture.mb_slice_id.len()),
+            (Some(budget), Some(picture)) => {
+                budget.reserve(picture.mb_slice_id.len())
+                    && budget.admit_picture_storage(|| {
+                        let field_motion_copy = if picture.mbaff_frame_flag {
+                            picture
+                                .mb_field_decoding
+                                .len()
+                                .checked_mul(core::mem::size_of::<bool>())?
+                        } else {
+                            0
+                        };
+                        self.live_picture_storage()?
+                            .checked_add(picture.frame.reference_copy_bytes()?)?
+                            .checked_add(field_motion_copy)
+                    })
+            }
             _ => true,
         }
+    }
+
+    fn live_picture_storage(&self) -> Option<usize> {
+        self.dpb
+            .picture_storage_bytes()?
+            .checked_add(
+                self.pending
+                    .as_ref()
+                    .map_or(Some(0), PictureState::storage_bytes)?,
+            )?
+            .checked_add(
+                self.pending_field
+                    .as_ref()
+                    .map_or(Some(0), Frame::storage_bytes)?,
+            )
     }
 
     /// Finalize the pending picture: apply deblocking, insert into DPB, return frame.
@@ -568,10 +794,29 @@ impl Decoder {
         &mut self,
         nal: &NalUnit,
         budget: Option<&mut MacroblockBudget>,
+        finalized: Option<&Frame>,
     ) -> Result<(), DecodeError> {
         let plan = prepare_slice(&self.sps_table, &self.pps_table, &mut self.dpb, nal)?;
-        if budget.is_some_and(|budget| !budget.reserve(plan.total_mbs)) {
-            return Ok(());
+        if let Some(budget) = budget {
+            if !budget.reserve(plan.total_mbs)
+                || !budget.admit_picture_storage(|| {
+                    let bytes = self
+                        .live_picture_storage()?
+                        .checked_add(finalized.map_or(Some(0), Frame::storage_bytes)?)?;
+                    let additional = if self
+                        .pending
+                        .as_ref()
+                        .is_some_and(|picture| plan.reuses(picture))
+                    {
+                        0
+                    } else {
+                        plan.picture_allocation_bytes()?
+                    };
+                    bytes.checked_add(additional)
+                })
+            {
+                return Ok(());
+            }
         }
         let pending = self.pending.take();
         // run_slice always leaves a picture (on failure, the MBs decoded
@@ -742,6 +987,49 @@ impl SlicePlan {
             bottom_field: self.header.bottom_field_flag,
             reference: self.nal_ref_idc != 0,
         }
+    }
+
+    fn reuses(&self, pending: &PictureState) -> bool {
+        self.header.first_mb_in_slice > 0 && pending.mb_slice_id.len() == self.total_mbs
+    }
+
+    fn picture_allocation_bytes(&self) -> Option<usize> {
+        use core::mem::size_of;
+
+        let chroma = ChromaFormat::from_idc(self.sps.chroma_format_idc);
+        let width = self.coded_width as usize;
+        let height = self.coded_height as usize;
+        let samples = width.checked_mul(height)?.checked_add(
+            (width / 2)
+                .checked_mul(height >> chroma.shift_y())?
+                .checked_mul(2)?,
+        )?;
+        let sample_bytes = if self.sps.bit_depth_luma_minus8 == 2 {
+            2
+        } else {
+            1
+        };
+        let plane_bytes = samples.checked_mul(sample_bytes)?;
+
+        // Fixed-length buffers in the PictureState initializer in run_slice_px.
+        let per_mb = (16 + 8 + 8 + 16 + 1) * size_of::<u8>()
+            + 4 * 16 * size_of::<[i16; 2]>()
+            + 2 * 16 * size_of::<i8>()
+            + 2 * 16 * size_of::<i32>()
+            + size_of::<MbInfo>()
+            + 2 * size_of::<u16>()
+            + (4 + 16) * size_of::<bool>();
+        let fixed_arrays = self.total_mbs.checked_mul(per_mb)?;
+        let field_flags = self.total_mbs.div_ceil(2).checked_mul(size_of::<bool>())?;
+        let marking = self
+            .header
+            .mmco_ops
+            .len()
+            .checked_mul(size_of::<(u32, u32)>())?;
+        plane_bytes
+            .checked_add(fixed_arrays)?
+            .checked_add(field_flags)?
+            .checked_add(marking)
     }
 }
 
@@ -1168,9 +1456,7 @@ fn run_slice_px<P: Pixel>(
             state: Box::new(ps),
         });
     }
-    let is_continuation = header.first_mb_in_slice > 0
-        && pending.is_some()
-        && pending.as_ref().unwrap().mb_slice_id.len() == total_mbs;
+    let is_continuation = pending.as_ref().is_some_and(|picture| plan.reuses(picture));
     let ps = if is_continuation {
         pending.take().unwrap()
     } else {
@@ -2583,6 +2869,78 @@ mod tests {
     use super::*;
     use crate::nal::parse_annex_b;
     use std::collections::HashMap;
+
+    #[test]
+    fn picture_storage_counts_planes_and_macroblock_scratch_before_setup() {
+        let nals = parse_annex_b(include_bytes!("../testdata/single_frame.h264"));
+        let (slice, headers) = nals.split_last().unwrap();
+        assert_eq!(slice.nal_unit_type, NalUnitType::SliceIdr);
+        let setup = |limit| {
+            let mut decoder = PictureLimitedDecoder::new(4, limit);
+            for nal in headers {
+                assert!(decoder.decode_nal(nal).unwrap().is_none());
+            }
+            decoder
+        };
+        let mut decoder = setup(0);
+        let Err(PictureLimitedDecodeError::PictureStorage(PictureStorageLimitExceeded {
+            required: Some(required),
+            limit: 0,
+        })) = decoder.decode_nal(slice)
+        else {
+            panic!("initial picture allocation must be refused");
+        };
+        assert!(required > include_bytes!("../testdata/single_frame.yuv").len());
+        assert!(decoder.inner.decoder.pending.is_none());
+        let mut one_less = setup(required - 1);
+        assert!(matches!(
+            one_less.decode_nal(slice),
+            Err(PictureLimitedDecodeError::PictureStorage(_))
+        ));
+        assert!(one_less.inner.decoder.pending.is_none());
+        let mut exact = setup(required);
+        assert!(exact.decode_nal(slice).unwrap().is_none());
+        assert!(exact.inner.decoder.pending.is_some());
+    }
+
+    #[test]
+    fn picture_storage_reserves_the_live_reference_copy_before_finalization() {
+        let nals = parse_annex_b(include_bytes!("../testdata/single_frame.h264"));
+        let expected = include_bytes!("../testdata/single_frame.yuv");
+        let setup = |limit| {
+            let mut decoder = PictureLimitedDecoder::new(4, limit);
+            for nal in &nals {
+                assert!(decoder.decode_nal(nal).unwrap().is_none());
+            }
+            decoder
+        };
+        let live = setup(usize::MAX)
+            .inner
+            .decoder
+            .live_picture_storage()
+            .unwrap();
+        let required = live + expected.len();
+        let mut one_less = setup(required - 1);
+        let refusal = PictureStorageLimitExceeded {
+            required: Some(required),
+            limit: required - 1,
+        };
+        assert!(
+            matches!(one_less.flush(), Err(PictureLimitedDecodeError::PictureStorage(error)) if error == refusal)
+        );
+        assert!(one_less.inner.decoder.pending.is_some());
+        assert_eq!(one_less.inner.decoder.dpb.picture_storage_bytes(), Some(0));
+        assert!(
+            matches!(one_less.decode_nal(nals.last().unwrap()), Err(PictureLimitedDecodeError::PictureStorage(error)) if error == refusal)
+        );
+
+        let mut exact = setup(required);
+        let frame = exact.flush().unwrap().expect("decoded picture");
+        assert_eq!((frame.width, frame.height), (16, 16));
+        let decoded: Vec<u8> = frame.y.into_iter().chain(frame.u).chain(frame.v).collect();
+        assert_eq!(decoded.as_slice(), expected);
+        assert!(exact.inner.decoder.dpb.picture_storage_bytes().unwrap() >= expected.len());
+    }
 
     #[test]
     fn macroblock_budget_admits_slice_and_flush_at_exact_limit() {
@@ -4579,7 +4937,7 @@ mod tests {
             // decode_nal conceals the error (the MBs before it are kept),
             // so check the slice decode itself
             assert!(matches!(
-                decoder.decode_slice(&truncated, None),
+                decoder.decode_slice(&truncated, None, None),
                 Err(DecodeError::InvalidSyntax(
                     "CABAC read past the end of the slice data"
                 ))
