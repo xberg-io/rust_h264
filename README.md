@@ -1,5 +1,9 @@
 # rust_h264
 
+Xberg publishes this fork of [roticv/rust_h264](https://github.com/roticv/rust_h264)
+as `xberg-rust-h264`. The library is still imported as `rust_h264`. The fork
+adds opt-in work and picture-storage limits and a bounded progressive IDR decoder.
+
 While working on rust_media, it was found that there isn't any sufficiently good open source h264 decoder. There is openH264, but it is limited to baseline h264. ffmpeg has its own h264 decoder but it isn't split out as a library.
 
 Hence, the idea is to attempt to create an open source h264 decoder.

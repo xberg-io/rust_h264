@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Xberg fork 0.6.1
+
+### Added
+- Publish the decoder as `xberg-rust-h264` with the `rust_h264` library name.
+- Add opt-in macroblock work and picture-storage limits and a bounded progressive IDR decoder.
+
 ## [Unreleased]
 
 ### Added

@@ -1,15 +1,18 @@
 [package]
-name = "rust_h264"
+name = "xberg-rust-h264"
 version = "0.6.1"
 edition = "2021"
 # Oldest compiler checked in CI (the msrv job)
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
-description = "Pure Rust H.264/AVC video decoder"
-repository = "https://github.com/roticv/rust_h264"
+description = "Xberg fork of the pure Rust H.264/AVC decoder with bounded progressive IDR decoding"
+repository = "https://github.com/xberg-io/rust_h264"
 keywords = ["h264", "avc", "video", "decoder", "codec"]
 categories = ["multimedia::video"]
 exclude = ["testdata/", "examples/", "fuzz/", "BENCHMARK.md"]
+
+[lib]
+name = "rust_h264"
 
 [features]
 default = ["std"]

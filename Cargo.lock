@@ -740,14 +740,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rust_h264"
-version = "0.6.1"
-dependencies = [
- "minifb",
- "pprof",
-]
-
-[[package]]
 name = "rustc-demangle"
 version = "0.1.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1322,6 +1314,14 @@ dependencies = [
  "libc",
  "once_cell",
  "pkg-config",
+]
+
+[[package]]
+name = "xberg-rust-h264"
+version = "0.6.1"
+dependencies = [
+ "minifb",
+ "pprof",
 ]
 
 [[package]]
